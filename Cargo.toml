@@ -1,6 +1,6 @@
 [package]
 name = "edge-tts"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "MIT"
 description = "YaJarvis TTS plugin: Microsoft Edge neural voices (Svetlana/Dmitry), free and without a key"

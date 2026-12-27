@@ -10,7 +10,8 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tungstenite::client::client_with_config;
@@ -20,8 +21,40 @@ use tungstenite::{Error as WsError, Message};
 
 use crate::drm;
 
-const HOST: &str = "speech.platform.bing.com";
-const CHROMIUM_FULL_VERSION: &str = "143.0.3650.75";
+/// Microsoft migrated Edge Read Aloud to `api.msedgeservices.com`
+/// with the Sec-MS-GEC v2 token; the legacy host now resets or 403s
+/// depending on region/VPN egress (seen live on the speaker:
+/// Connection reset by peer, while the same build worked from a VM).
+/// Primary is the new endpoint, legacy stays as fallback.
+struct Endpoint {
+    host: &'static str,
+    path: &'static str,
+    key_param: &'static str,
+    gec_version: &'static str,
+    ua_major: &'static str,
+}
+const ENDPOINTS: [Endpoint; 2] = [
+    Endpoint {
+        host: "api.msedgeservices.com",
+        path: "/tts/cognitiveservices/websocket/v1",
+        key_param: "Ocp-Apim-Subscription-Key",
+        gec_version: "2-155.0.4283.45",
+        ua_major: "155",
+    },
+    Endpoint {
+        host: "speech.platform.bing.com",
+        path: "/consumer/speech/synthesize/readaloud/edge/v1",
+        key_param: "TrustedClientToken",
+        gec_version: "2-143.0.3650.75",
+        ua_major: "143",
+    },
+];
+/// Core may call tts.speak for many phrases in parallel; Microsoft
+/// resets/429s connection bursts, so syntheses are serialized and
+/// paced, and the endpoint that last worked is tried first.
+static SYNTH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static PREFERRED_ENDPOINT: AtomicUsize = AtomicUsize::new(0);
+static LAST_CONNECT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 const OUTPUT_FORMAT: &str = "audio-24khz-48kbitrate-mono-mp3";
 
 pub struct EdgeClient {
@@ -42,7 +75,9 @@ impl EdgeClient {
         }
     }
 
-    /// Synthesize one chunk; returns MP3 bytes.
+    /// Synthesize one chunk; returns MP3 bytes. Tries the new
+    /// endpoint first, then the legacy one; per endpoint, one
+    /// clock-skew retry on 403 and one retry on a dropped connection.
     pub fn synth_mp3(
         &mut self,
         text: &str,
@@ -51,30 +86,70 @@ impl EdgeClient {
         pitch_hz: i32,
         deadline: Instant,
     ) -> Result<Vec<u8>, String> {
-        match self.synth_once(text, full_voice, rate_pct, pitch_hz, deadline) {
-            Err(SynthError::Forbidden(server_unix)) => {
-                // Most likely our clock is off: align to the server's
-                // Date and retry once, like edge-tts does.
-                if let Some(server_unix) = server_unix {
-                    self.clock_skew_secs = server_unix - unix_now();
+        let _guard = SYNTH_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut last_err = String::new();
+        let preferred = PREFERRED_ENDPOINT.load(Ordering::Relaxed) % ENDPOINTS.len();
+        for offset in 0..ENDPOINTS.len() {
+            let index = (preferred + offset) % ENDPOINTS.len();
+            let endpoint = &ENDPOINTS[index];
+            match self.synth_endpoint(endpoint, text, full_voice, rate_pct, pitch_hz, deadline) {
+                Ok(mp3) => {
+                    eprintln!("[edge-tts] {} ok, {} mp3 bytes", endpoint.host, mp3.len());
+                    PREFERRED_ENDPOINT.store(index, Ordering::Relaxed);
+                    return Ok(mp3);
                 }
-                self.synth_once(text, full_voice, rate_pct, pitch_hz, deadline)
-                    .map_err(|e| e.message())
+                Err(msg) => {
+                    eprintln!("[edge-tts] {} failed: {msg}", endpoint.host);
+                    last_err = msg;
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
             }
-            Err(SynthError::Retryable(msg)) => {
-                // Connection dropped before any audio (seen live at
-                // token-window boundaries): one retry after a pause.
-                eprintln!("[edge-tts] retrying after: {msg}");
-                std::thread::sleep(Duration::from_millis(400));
-                self.synth_once(text, full_voice, rate_pct, pitch_hz, deadline)
-                    .map_err(|e| e.message())
+        }
+        Err(last_err)
+    }
+
+    fn synth_endpoint(
+        &mut self,
+        endpoint: &Endpoint,
+        text: &str,
+        full_voice: &str,
+        rate_pct: i32,
+        pitch_hz: i32,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, String> {
+        let mut skew_retried = false;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match self.synth_once(endpoint, text, full_voice, rate_pct, pitch_hz, deadline) {
+                Ok(mp3) => return Ok(mp3),
+                Err(SynthError::Forbidden(server_unix)) if !skew_retried => {
+                    skew_retried = true;
+                    if let Some(server_unix) = server_unix {
+                        self.clock_skew_secs = server_unix - unix_now();
+                    }
+                }
+                Err(SynthError::Retryable(msg)) if attempt < 3 => {
+                    let pause = Duration::from_millis(400 * (1 << (attempt - 1)) * attempt);
+                    eprintln!("[edge-tts] retrying after: {msg}");
+                    if Instant::now() + pause >= deadline {
+                        return Err(msg);
+                    }
+                    std::thread::sleep(pause);
+                }
+                Err(e) => return Err(e.message()),
             }
-            other => other.map_err(|e| e.message()),
         }
     }
 
     fn synth_once(
         &self,
+        endpoint: &Endpoint,
         text: &str,
         full_voice: &str,
         rate_pct: i32,
@@ -82,19 +157,24 @@ impl EdgeClient {
         deadline: Instant,
     ) -> Result<Vec<u8>, SynthError> {
         let url = format!(
-            "wss://{HOST}/consumer/speech/synthesize/readaloud/edge/v1\
-             ?TrustedClientToken={}&ConnectionId={}&Sec-MS-GEC={}&Sec-MS-GEC-Version=2-{}",
+            "wss://{}{}?{}={}&ConnectionId={}&Sec-MS-GEC={}&Sec-MS-GEC-Version={}",
+            endpoint.host,
+            endpoint.path,
+            endpoint.key_param,
             drm::TRUSTED_CLIENT_TOKEN,
             random_hex(16),
             drm::sec_ms_gec_v2(unix_now() + self.clock_skew_secs),
-            CHROMIUM_FULL_VERSION
+            endpoint.gec_version
         );
         let request = tungstenite::http::Request::builder()
             .uri(&url)
             .header(
                 "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-                 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0",
+                format!(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+                     (KHTML, like Gecko) Chrome/{}.0.0.0 Safari/537.36 Edg/{}.0.0.0",
+                    endpoint.ua_major, endpoint.ua_major
+                ),
             )
             .header("Accept-Encoding", "gzip, deflate, br, zstd")
             .header("Accept-Language", "en-US,en;q=0.9")
@@ -107,7 +187,7 @@ impl EdgeClient {
             .header("Cookie", format!("muid={};", random_hex(16).to_uppercase()))
             // client_with_config takes the request as-is: the upgrade
             // headers tungstenite would generate for a bare URL go here.
-            .header("Host", HOST)
+            .header("Host", endpoint.host)
             .header("Connection", "Upgrade")
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")
@@ -118,7 +198,8 @@ impl EdgeClient {
             .body(())
             .map_err(|e| SynthError::Other(format!("не удалось собрать запрос Edge: {e}")))?;
 
-        let stream = tls_connect(deadline).map_err(SynthError::Other)?;
+        pace_connections();
+        let stream = tls_connect(endpoint.host, deadline).map_err(SynthError::Other)?;
         let config = WebSocketConfig::default()
             .max_message_size(Some(16 << 20))
             .max_frame_size(Some(16 << 20));
@@ -133,6 +214,10 @@ impl EdgeClient {
                             .and_then(|v| v.to_str().ok())
                             .and_then(parse_http_date);
                         SynthError::Forbidden(server_unix)
+                    } else if status == 429 {
+                        SynthError::Retryable(
+                            "Edge ограничил частоту запросов (HTTP 429)".into(),
+                        )
                     } else {
                         SynthError::Other(format!(
                             "Edge отклонил подключение: HTTP {status}"
@@ -255,19 +340,33 @@ impl SynthError {
     }
 }
 
+fn pace_connections() {
+    let cell = LAST_CONNECT.get_or_init(|| Mutex::new(None));
+    let mut last = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = *last {
+        let elapsed = prev.elapsed();
+        let min_gap = Duration::from_millis(350);
+        if elapsed < min_gap {
+            std::thread::sleep(min_gap - elapsed);
+        }
+    }
+    *last = Some(Instant::now());
+}
+
 /// TCP + TLS to the endpoint. Roots: Mozilla (webpki) plus the system
 /// store when present, so it works both on the speaker and behind a
 /// local CA. Certificate verification is never disabled.
 fn tls_connect(
+    host: &str,
     deadline: Instant,
 ) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .filter(|d| *d > Duration::from_millis(200))
         .ok_or("не хватило времени на подключение к Edge")?;
-    let addrs: Vec<_> = (HOST, 443)
+    let addrs: Vec<_> = (host, 443)
         .to_socket_addrs()
-        .map_err(|e| format!("не удалось разрешить {HOST}: {e}"))?
+        .map_err(|e| format!("не удалось разрешить {host}: {e}"))?
         .collect();
     let mut last_err = String::new();
     let mut tcp = None;
@@ -280,7 +379,7 @@ fn tls_connect(
             Err(e) => last_err = e.to_string(),
         }
     }
-    let tcp = tcp.ok_or_else(|| format!("не удалось подключиться к {HOST}: {last_err}"))?;
+    let tcp = tcp.ok_or_else(|| format!("не удалось подключиться к {host}: {last_err}"))?;
     let _ = tcp.set_nodelay(true);
     let io_timeout = remaining.min(Duration::from_secs(15));
     let _ = tcp.set_read_timeout(Some(io_timeout));
@@ -301,7 +400,7 @@ fn tls_connect(
         .map_err(|e| format!("ошибка TLS к Edge: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let server_name = rustls::pki_types::ServerName::try_from(HOST)
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
         .map_err(|e| format!("некорректное имя хоста Edge: {e}"))?;
     let conn = rustls::ClientConnection::new(Arc::new(config), server_name)
         .map_err(|e| format!("ошибка TLS к Edge: {e}"))?;
