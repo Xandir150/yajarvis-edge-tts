@@ -1,0 +1,64 @@
+{
+  "actions": [
+    {
+      "id": "test",
+      "label": "Проверить синтез"
+    },
+    {
+      "id": "how-to",
+      "label": "Как включить в «Своём пайплайне»"
+    }
+  ],
+  "api": 1,
+  "arch": "arm64",
+  "author": "ahegaocore",
+  "category": "assistant",
+  "description": "Озвучка для «Своего пайплайна (STT → LLM → TTS)»: нейросетевые голоса Microsoft Edge Светлана и Дмитрий, бесплатно и без ключа, текст читается дословно. Выберите Edge TTS на шаге TTS в профиле ассистента.",
+  "homepage": "https://github.com/ahegaocore/yajarvis-edge-tts",
+  "icon": "voice",
+  "id": "edge-tts",
+  "kind": "rust",
+  "main": "edge-tts",
+  "min_core": "0.11.3",
+  "name": "Edge TTS",
+  "permissions": [],
+  "provides": [
+    "tts"
+  ],
+  "settings": [
+    {
+      "default": "Светлана (ru-RU-SvetlanaNeural)",
+      "hint": "Голос Microsoft Edge для русского языка. Если ядро передаёт свой голос в запросе озвучки, используется он.",
+      "key": "voice",
+      "label": "Голос Edge",
+      "options": [
+        "Светлана (ru-RU-SvetlanaNeural)",
+        "Дмитрий (ru-RU-DmitryNeural)"
+      ],
+      "type": "select"
+    },
+    {
+      "default": 0,
+      "hint": "0 — обычная скорость. Плюс — быстрее, минус — медленнее.",
+      "key": "rate",
+      "label": "Скорость речи",
+      "max": 50,
+      "min": -50,
+      "step": 5,
+      "type": "range",
+      "unit": "%"
+    },
+    {
+      "default": 0,
+      "hint": "0 — обычная высота. Плюс — выше, минус — ниже.",
+      "key": "pitch",
+      "label": "Высота голоса",
+      "max": 50,
+      "min": -50,
+      "step": 5,
+      "type": "range",
+      "unit": "Гц"
+    }
+  ],
+  "version": "1.0.0"
+}
