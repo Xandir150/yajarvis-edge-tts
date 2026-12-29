@@ -92,9 +92,13 @@ pub fn synthesize(
     let mut client = edge::EdgeClient::new();
     let has_fallback = !settings.google_api_key.trim().is_empty()
         && google::voice_for(short).is_some();
+    let mut first_err: Option<String> = None;
     for chunk in &chunks {
         if Instant::now() >= deadline {
-            return Err("не хватило времени на синтез речи".into());
+            if pcm.is_empty() {
+                return Err("не хватило времени на синтез речи".into());
+            }
+            break;
         }
         let cache_key = format!("{short}|{}|{}|{chunk}", settings.rate_pct, settings.pitch_hz);
         if chunk.chars().count() <= CACHE_MAX_CHARS {
@@ -120,15 +124,21 @@ pub fn synthesize(
             settings.pitch_hz,
             edge_deadline,
         ) {
-            Ok(mp3) => {
-                let part = audio::mp3_to_pcm24(&mp3)?;
-                if chunk.chars().count() <= CACHE_MAX_CHARS {
-                    cache_put(cache_key, &part);
+            Ok(mp3) => match audio::mp3_to_pcm24(&mp3) {
+                Ok(part) => {
+                    if chunk.chars().count() <= CACHE_MAX_CHARS {
+                        cache_put(cache_key, &part);
+                    }
+                    Ok(part)
                 }
-                part
-            }
+                Err(e) => Err(e),
+            },
             Err(edge_err) if has_fallback => {
                 eprintln!("[edge-tts] edge failed ({edge_err}), google fallback");
+                // Report only the fallback's own error: carrying the
+                // Edge "HTTP 429" text into the final error made the
+                // core diagnose quota_exceeded even when Google
+                // failed on a plain TLS EOF (live 2026-12-29).
                 google::synth_pcm(
                     &settings.google_api_key,
                     chunk,
@@ -137,14 +147,24 @@ pub fn synthesize(
                     settings.pitch_hz,
                     (Instant::now() + Duration::from_secs(12)).min(deadline),
                 )
-                .map_err(|g| format!("{edge_err}; Google fallback: {g}"))?
             }
-            Err(e) => return Err(e),
+            Err(e) => Err(e),
         };
-        pcm.extend_from_slice(&part);
+        match part {
+            Ok(part) => pcm.extend_from_slice(&part),
+            // One failed chunk must not kill the rest of the reply:
+            // skip it and keep synthesizing the remaining chunks;
+            // the error surfaces only if nothing was synthesized.
+            Err(e) => {
+                eprintln!("[edge-tts] chunk failed, continuing: {e}");
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
     }
     if pcm.is_empty() {
-        return Err("синтез вернул пустое аудио".into());
+        return Err(first_err.unwrap_or_else(|| "синтез вернул пустое аудио".into()));
     }
     Ok(pcm)
 }
