@@ -67,10 +67,10 @@ impl EdgeClient {
         }
     }
 
-    /// Synthesize one chunk; returns MP3 bytes. A part is not lost on
-    /// the first 429/reset: retry with exponential backoff + jitter
-    /// until the deadline (the core waits 45 s per part). One
-    /// clock-skew retry on 403.
+    /// Synthesize one chunk; returns MP3 bytes. Retry 429/reset with
+    /// short backoff, but only inside the caller's per-part deadline
+    /// (<=9 s, see lib.rs): blocking longer starves the core player
+    /// queue and kills the whole session. One clock-skew retry on 403.
     pub fn synth_mp3(
         &mut self,
         text: &str,
@@ -83,6 +83,11 @@ impl EdgeClient {
             .get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Queued behind another part while the budget ticked away:
+        // fail fast, the core skips to the next part.
+        if deadline <= Instant::now() + Duration::from_millis(1200) {
+            return Err("Edge: не хватило бюджета части (очередь синтеза)".into());
+        }
         let mut skew_retried = false;
         let mut attempt = 0u32;
         loop {
@@ -102,10 +107,15 @@ impl EdgeClient {
                 Err(e) => {
                     let pause = match &e {
                         SynthError::RateLimited(_) => {
-                            set_cooldown(backoff(attempt, 1500, 12_000));
-                            backoff(attempt, 1500, 12_000)
+                            let pause = backoff(attempt, 1200, 2500);
+                            // Cooldown outlives this part's own sleep by
+                            // the pacing gap, so the NEXT part does not
+                            // burst straight into another 429 (before,
+                            // it had ~0-80 ms left: meaningless).
+                            set_cooldown(pause + Duration::from_millis(700));
+                            pause
                         }
-                        SynthError::Retryable(_) => backoff(attempt, 600, 6_000),
+                        SynthError::Retryable(_) => backoff(attempt, 500, 1200),
                         _ => return Err(e.message()),
                     };
                     let msg = e.message();
@@ -339,7 +349,9 @@ fn wait_cooldown(deadline: Instant) {
     let until = *cell.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(until) = until {
         let now = Instant::now();
-        if until > now && until + Duration::from_millis(800) < deadline {
+        if until > now + Duration::from_millis(250)
+            && until + Duration::from_millis(800) < deadline
+        {
             eprintln!("[edge-tts] 429 cooldown {:?} before next part", until - now);
             std::thread::sleep(until - now);
         }
@@ -596,6 +608,16 @@ mod tests {
         let (path, payload) = parse_binary(&frame).unwrap();
         assert_eq!(path, "audio");
         assert_eq!(payload, &[0xFF, 0xF3, 1, 2]);
+    }
+
+    #[test]
+    fn backoff_stays_short() {
+        // 1.1.1: a part must never block the player queue for tens of
+        // seconds; pauses are capped well under the 9 s part budget.
+        for attempt in 1..=6 {
+            assert!(backoff(attempt, 1200, 2500) <= Duration::from_millis(2900));
+            assert!(backoff(attempt, 500, 1200) <= Duration::from_millis(1600));
+        }
     }
 
     #[test]

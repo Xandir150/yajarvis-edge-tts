@@ -73,7 +73,7 @@ impl EdgeTtsPlugin {
                 return Err("пустой текст для озвучки".to_string());
             }
             let started = Instant::now();
-            // Ядро ждёт tts.speak 45 с; ретраи 429 живут внутри этого бюджета.
+            // Ядро ждёт tts.speak 45 с, но бюджет части внутри — 9 с (lib.rs).
             let deadline = edge_tts::deadline(43);
             let result = tokio::task::spawn_blocking(move || {
                 synthesize(&settings.synth, &text, &voice, deadline)

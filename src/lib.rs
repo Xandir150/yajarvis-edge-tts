@@ -104,16 +104,15 @@ pub fn synthesize(
                 continue;
             }
         }
-        // Reserve the tail of the budget for the Google fallback so a
-        // part is spoken by Google instead of being lost to 429.
-        let edge_deadline = if has_fallback {
-            deadline
-                .checked_sub(Duration::from_secs(10))
-                .filter(|d| *d > Instant::now())
-                .unwrap_or(deadline)
-        } else {
-            deadline
-        };
+        // Per-part budget, NOT the whole 45 s core budget: live
+        // 2026-12-29 a part retrying 429 for 27 s starved the player
+        // queue, the session died ("нет ответа модели") and the rest
+        // of the text never played. Cap Edge at 9 s per part (5 s
+        // when Google fallback can take over): on failure return the
+        // error fast so the core moves on to the next part, as in
+        // 1.0.1, instead of losing the whole reply.
+        let edge_budget = if has_fallback { 5 } else { 9 };
+        let edge_deadline = (Instant::now() + Duration::from_secs(edge_budget)).min(deadline);
         let part = match client.synth_mp3(
             chunk,
             &full,
@@ -136,7 +135,7 @@ pub fn synthesize(
                     short,
                     settings.rate_pct,
                     settings.pitch_hz,
-                    deadline,
+                    (Instant::now() + Duration::from_secs(12)).min(deadline),
                 )
                 .map_err(|g| format!("{edge_err}; Google fallback: {g}"))?
             }
