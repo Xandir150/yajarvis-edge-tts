@@ -58,7 +58,17 @@
       "step": 5,
       "type": "range",
       "unit": "Гц"
+    },
+    {
+      "default": "",
+      "hint": "Необязательно. Если Edge ограничит частоту (429) и часть не озвучится, она уйдёт в Google Cloud TTS этим ключом (WaveNet C/D, расходуется квота Google). Можно вставить тот же ключ, что в плагине Google Cloud TTS. Пусто — без fallback, часть повторяется в Edge до конца бюджета.",
+      "key": "google_api_key",
+      "label": "Ключ Google для fallback при 429",
+      "type": "password"
     }
   ],
-  "version": "1.0.1"
+  "version": "1.1.0",
+  "types": [
+    "tts"
+  ]
 }

@@ -11,7 +11,6 @@
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tungstenite::client::client_with_config;
@@ -22,10 +21,10 @@ use tungstenite::{Error as WsError, Message};
 use crate::drm;
 
 /// Microsoft migrated Edge Read Aloud to `api.msedgeservices.com`
-/// with the Sec-MS-GEC v2 token; the legacy host now resets or 403s
-/// depending on region/VPN egress (seen live on the speaker:
-/// Connection reset by peer, while the same build worked from a VM).
-/// Primary is the new endpoint, legacy stays as fallback.
+/// with the Sec-MS-GEC v2 token. The legacy host
+/// `speech.platform.bing.com` only resets connections now (seen live
+/// 2026-12-29: parts were lost after retries burned on it), so it is
+/// gone: retries stay on the working endpoint.
 struct Endpoint {
     host: &'static str,
     path: &'static str,
@@ -33,27 +32,20 @@ struct Endpoint {
     gec_version: &'static str,
     ua_major: &'static str,
 }
-const ENDPOINTS: [Endpoint; 2] = [
-    Endpoint {
-        host: "api.msedgeservices.com",
-        path: "/tts/cognitiveservices/websocket/v1",
-        key_param: "Ocp-Apim-Subscription-Key",
-        gec_version: "2-155.0.4283.45",
-        ua_major: "155",
-    },
-    Endpoint {
-        host: "speech.platform.bing.com",
-        path: "/consumer/speech/synthesize/readaloud/edge/v1",
-        key_param: "TrustedClientToken",
-        gec_version: "2-143.0.3650.75",
-        ua_major: "143",
-    },
-];
+const ENDPOINT: Endpoint = Endpoint {
+    host: "api.msedgeservices.com",
+    path: "/tts/cognitiveservices/websocket/v1",
+    key_param: "Ocp-Apim-Subscription-Key",
+    gec_version: "2-155.0.4283.45",
+    ua_major: "155",
+};
 /// Core may call tts.speak for many phrases in parallel; Microsoft
 /// resets/429s connection bursts, so syntheses are serialized and
 /// paced, and the endpoint that last worked is tried first.
 static SYNTH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static PREFERRED_ENDPOINT: AtomicUsize = AtomicUsize::new(0);
+/// After a 429 every following part waits out the cooldown instead of
+/// hammering Microsoft in a burst and collecting more 429s.
+static COOLDOWN_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static LAST_CONNECT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 const OUTPUT_FORMAT: &str = "audio-24khz-48kbitrate-mono-mp3";
 
@@ -75,9 +67,10 @@ impl EdgeClient {
         }
     }
 
-    /// Synthesize one chunk; returns MP3 bytes. Tries the new
-    /// endpoint first, then the legacy one; per endpoint, one
-    /// clock-skew retry on 403 and one retry on a dropped connection.
+    /// Synthesize one chunk; returns MP3 bytes. A part is not lost on
+    /// the first 429/reset: retry with exponential backoff + jitter
+    /// until the deadline (the core waits 45 s per part). One
+    /// clock-skew retry on 403.
     pub fn synth_mp3(
         &mut self,
         text: &str,
@@ -90,59 +83,38 @@ impl EdgeClient {
             .get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut last_err = String::new();
-        let preferred = PREFERRED_ENDPOINT.load(Ordering::Relaxed) % ENDPOINTS.len();
-        for offset in 0..ENDPOINTS.len() {
-            let index = (preferred + offset) % ENDPOINTS.len();
-            let endpoint = &ENDPOINTS[index];
-            match self.synth_endpoint(endpoint, text, full_voice, rate_pct, pitch_hz, deadline) {
-                Ok(mp3) => {
-                    eprintln!("[edge-tts] {} ok, {} mp3 bytes", endpoint.host, mp3.len());
-                    PREFERRED_ENDPOINT.store(index, Ordering::Relaxed);
-                    return Ok(mp3);
-                }
-                Err(msg) => {
-                    eprintln!("[edge-tts] {} failed: {msg}", endpoint.host);
-                    last_err = msg;
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                }
-            }
-        }
-        Err(last_err)
-    }
-
-    fn synth_endpoint(
-        &mut self,
-        endpoint: &Endpoint,
-        text: &str,
-        full_voice: &str,
-        rate_pct: i32,
-        pitch_hz: i32,
-        deadline: Instant,
-    ) -> Result<Vec<u8>, String> {
         let mut skew_retried = false;
-        let mut attempt = 0;
+        let mut attempt = 0u32;
         loop {
             attempt += 1;
-            match self.synth_once(endpoint, text, full_voice, rate_pct, pitch_hz, deadline) {
-                Ok(mp3) => return Ok(mp3),
+            wait_cooldown(deadline);
+            match self.synth_once(&ENDPOINT, text, full_voice, rate_pct, pitch_hz, deadline) {
+                Ok(mp3) => {
+                    eprintln!("[edge-tts] {} ok, {} mp3 bytes", ENDPOINT.host, mp3.len());
+                    return Ok(mp3);
+                }
                 Err(SynthError::Forbidden(server_unix)) if !skew_retried => {
                     skew_retried = true;
                     if let Some(server_unix) = server_unix {
                         self.clock_skew_secs = server_unix - unix_now();
                     }
                 }
-                Err(SynthError::Retryable(msg)) if attempt < 3 => {
-                    let pause = Duration::from_millis(400 * (1 << (attempt - 1)) * attempt);
+                Err(e) => {
+                    let pause = match &e {
+                        SynthError::RateLimited(_) => {
+                            set_cooldown(backoff(attempt, 1500, 12_000));
+                            backoff(attempt, 1500, 12_000)
+                        }
+                        SynthError::Retryable(_) => backoff(attempt, 600, 6_000),
+                        _ => return Err(e.message()),
+                    };
+                    let msg = e.message();
                     eprintln!("[edge-tts] retrying after: {msg}");
-                    if Instant::now() + pause >= deadline {
+                    if Instant::now() + pause + Duration::from_millis(800) >= deadline {
                         return Err(msg);
                     }
                     std::thread::sleep(pause);
                 }
-                Err(e) => return Err(e.message()),
             }
         }
     }
@@ -215,9 +187,13 @@ impl EdgeClient {
                             .and_then(parse_http_date);
                         SynthError::Forbidden(server_unix)
                     } else if status == 429 {
-                        SynthError::Retryable(
+                        SynthError::RateLimited(
                             "Edge ограничил частоту запросов (HTTP 429)".into(),
                         )
+                    } else if status >= 500 {
+                        SynthError::Retryable(format!(
+                            "Edge временно недоступен: HTTP {status}"
+                        ))
                     } else {
                         SynthError::Other(format!(
                             "Edge отклонил подключение: HTTP {status}"
@@ -225,10 +201,10 @@ impl EdgeClient {
                     }
                 }
                 HandshakeError::Failure(e) => {
-                    SynthError::Other(format!("не удалось подключиться к Edge: {e}"))
+                    SynthError::Retryable(format!("не удалось подключиться к Edge: {e}"))
                 }
                 HandshakeError::Interrupted(_) => {
-                    SynthError::Other("подключение к Edge прервано".into())
+                    SynthError::Retryable("подключение к Edge прервано".into())
                 }
             }
         })?;
@@ -322,7 +298,9 @@ impl EdgeClient {
 
 enum SynthError {
     Forbidden(Option<f64>),
-    /// Dropped before any audio arrived; worth one retry.
+    /// HTTP 429: long backoff + global cooldown for following parts.
+    RateLimited(String),
+    /// Dropped before any audio arrived; retry until the deadline.
     Retryable(String),
     Other(String),
 }
@@ -335,7 +313,35 @@ impl SynthError {
                  токен Sec-MS-GEC зависит от часов"
                     .into()
             }
-            SynthError::Retryable(m) | SynthError::Other(m) => m,
+            SynthError::RateLimited(m) | SynthError::Retryable(m) | SynthError::Other(m) => m,
+        }
+    }
+}
+
+fn backoff(attempt: u32, base_ms: u64, cap_ms: u64) -> Duration {
+    let shift = (attempt - 1).min(5);
+    let ms = (base_ms << shift).min(cap_ms);
+    let jitter = (random_bytes(2)[0] as u64) * 400 / 255;
+    Duration::from_millis(ms + jitter)
+}
+
+fn set_cooldown(pause: Duration) {
+    let cell = COOLDOWN_UNTIL.get_or_init(|| Mutex::new(None));
+    let mut until = cell.lock().unwrap_or_else(|e| e.into_inner());
+    let target = Instant::now() + pause;
+    if until.map(|u| u < target).unwrap_or(true) {
+        *until = Some(target);
+    }
+}
+
+fn wait_cooldown(deadline: Instant) {
+    let cell = COOLDOWN_UNTIL.get_or_init(|| Mutex::new(None));
+    let until = *cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(until) = until {
+        let now = Instant::now();
+        if until > now && until + Duration::from_millis(800) < deadline {
+            eprintln!("[edge-tts] 429 cooldown {:?} before next part", until - now);
+            std::thread::sleep(until - now);
         }
     }
 }
@@ -345,7 +351,7 @@ fn pace_connections() {
     let mut last = cell.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(prev) = *last {
         let elapsed = prev.elapsed();
-        let min_gap = Duration::from_millis(350);
+        let min_gap = Duration::from_millis(700);
         if elapsed < min_gap {
             std::thread::sleep(min_gap - elapsed);
         }
@@ -356,7 +362,7 @@ fn pace_connections() {
 /// TCP + TLS to the endpoint. Roots: Mozilla (webpki) plus the system
 /// store when present, so it works both on the speaker and behind a
 /// local CA. Certificate verification is never disabled.
-fn tls_connect(
+pub(crate) fn tls_connect(
     host: &str,
     deadline: Instant,
 ) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {

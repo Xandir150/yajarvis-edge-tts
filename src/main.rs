@@ -38,6 +38,7 @@ impl Settings {
                 },
                 rate_pct: num("rate").clamp(-50, 50),
                 pitch_hz: num("pitch").clamp(-50, 50),
+                google_api_key: get("google_api_key"),
             },
         }
     }
@@ -72,8 +73,8 @@ impl EdgeTtsPlugin {
                 return Err("пустой текст для озвучки".to_string());
             }
             let started = Instant::now();
-            // Ядро ждёт tts.speak 45 с; оставляем запас на дорогу.
-            let deadline = edge_tts::deadline(40);
+            // Ядро ждёт tts.speak 45 с; ретраи 429 живут внутри этого бюджета.
+            let deadline = edge_tts::deadline(43);
             let result = tokio::task::spawn_blocking(move || {
                 synthesize(&settings.synth, &text, &voice, deadline)
             })

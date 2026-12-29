@@ -66,5 +66,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ steps.tag.outputs.tag }}" jarvis-plugin-arm64.zip jarvis-plugin-armv7.zip \
+          sha256sum jarvis-plugin-arm64.zip jarvis-plugin-armv7.zip > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "${{ steps.tag.outputs.tag }}" jarvis-plugin-arm64.zip jarvis-plugin-armv7.zip SHA256SUMS \
             --title "${{ steps.tag.outputs.tag }}" --generate-notes

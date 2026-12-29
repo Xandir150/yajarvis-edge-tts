@@ -5,9 +5,42 @@
 pub mod audio;
 pub mod drm;
 pub mod edge;
+pub mod google;
 pub mod text;
 
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Frequent short phrases ("Да?", "Готово", service replies) are
+/// synthesized once per plugin run; repeats cost no Edge request and
+/// cannot hit 429. In-memory only, LRU, bounded.
+static CACHE: OnceLock<Mutex<Vec<(String, Vec<u8>)>>> = OnceLock::new();
+const CACHE_MAX_ENTRIES: usize = 48;
+const CACHE_MAX_BYTES: usize = 8 << 20;
+const CACHE_MAX_CHARS: usize = 300;
+
+fn cache_get(key: &str) -> Option<Vec<u8>> {
+    let mut cache = CACHE.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap_or_else(|e| e.into_inner());
+    let pos = cache.iter().position(|(k, _)| k == key)?;
+    let entry = cache.remove(pos);
+    let pcm = entry.1.clone();
+    cache.push(entry);
+    Some(pcm)
+}
+
+fn cache_put(key: String, pcm: &[u8]) {
+    if pcm.len() > CACHE_MAX_BYTES / 4 {
+        return;
+    }
+    let mut cache = CACHE.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(k, _)| k != &key);
+    cache.push((key, pcm.to_vec()));
+    while cache.len() > CACHE_MAX_ENTRIES
+        || cache.iter().map(|(_, v)| v.len()).sum::<usize>() > CACHE_MAX_BYTES
+    {
+        cache.remove(0);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SynthSettings {
@@ -15,6 +48,9 @@ pub struct SynthSettings {
     pub edge_voice: String,
     pub rate_pct: i32,
     pub pitch_hz: i32,
+    /// Optional user Google Cloud TTS key: fallback only when Edge
+    /// keeps failing. Empty = no fallback.
+    pub google_api_key: String,
 }
 
 impl Default for SynthSettings {
@@ -23,6 +59,7 @@ impl Default for SynthSettings {
             edge_voice: "ru-RU-SvetlanaNeural".into(),
             rate_pct: 0,
             pitch_hz: 0,
+            google_api_key: String::new(),
         }
     }
 }
@@ -53,18 +90,59 @@ pub fn synthesize(
     let full = text::full_voice_name(short)
         .ok_or_else(|| format!("неизвестный голос Edge: {short}"))?;
     let mut client = edge::EdgeClient::new();
+    let has_fallback = !settings.google_api_key.trim().is_empty()
+        && google::voice_for(short).is_some();
     for chunk in &chunks {
         if Instant::now() >= deadline {
             return Err("не хватило времени на синтез речи".into());
         }
-        let mp3 = client.synth_mp3(
+        let cache_key = format!("{short}|{}|{}|{chunk}", settings.rate_pct, settings.pitch_hz);
+        if chunk.chars().count() <= CACHE_MAX_CHARS {
+            if let Some(cached) = cache_get(&cache_key) {
+                eprintln!("[edge-tts] cache hit, {} pcm bytes", cached.len());
+                pcm.extend_from_slice(&cached);
+                continue;
+            }
+        }
+        // Reserve the tail of the budget for the Google fallback so a
+        // part is spoken by Google instead of being lost to 429.
+        let edge_deadline = if has_fallback {
+            deadline
+                .checked_sub(Duration::from_secs(10))
+                .filter(|d| *d > Instant::now())
+                .unwrap_or(deadline)
+        } else {
+            deadline
+        };
+        let part = match client.synth_mp3(
             chunk,
             &full,
             settings.rate_pct,
             settings.pitch_hz,
-            deadline,
-        )?;
-        pcm.extend_from_slice(&audio::mp3_to_pcm24(&mp3)?);
+            edge_deadline,
+        ) {
+            Ok(mp3) => {
+                let part = audio::mp3_to_pcm24(&mp3)?;
+                if chunk.chars().count() <= CACHE_MAX_CHARS {
+                    cache_put(cache_key, &part);
+                }
+                part
+            }
+            Err(edge_err) if has_fallback => {
+                eprintln!("[edge-tts] edge failed ({edge_err}), google fallback");
+                google::synth_pcm(
+                    &settings.google_api_key,
+                    chunk,
+                    short,
+                    settings.rate_pct,
+                    settings.pitch_hz,
+                    deadline,
+                )
+                .map_err(|g| format!("{edge_err}; Google fallback: {g}"))?
+            }
+            Err(e) => return Err(e),
+        };
+        pcm.extend_from_slice(&part);
     }
     if pcm.is_empty() {
         return Err("синтез вернул пустое аудио".into());
@@ -75,4 +153,16 @@ pub fn synthesize(
 /// Convenience deadline: `secs` from now.
 pub fn deadline(secs: u64) -> Instant {
     Instant::now() + Duration::from_secs(secs)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_lru_roundtrip() {
+        cache_put("test-key-1".into(), &[1, 2, 3, 4]);
+        assert_eq!(cache_get("test-key-1"), Some(vec![1, 2, 3, 4]));
+        assert_eq!(cache_get("test-key-missing"), None);
+    }
 }
